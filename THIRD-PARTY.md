@@ -11,6 +11,8 @@
 - **ETSI EN 300 401**: the UEP sub-channel table (`crates/config/src/cu.rs`).
 - **claxon** (github.com/ruuda/claxon, Apache-2.0): the FLAC decoder for lossless input streams, linked
   as a library.
+- **QuickJS-ng** (github.com/quickjs-ng/quickjs, MIT) through **rquickjs** (github.com/DelSkayn/rquickjs,
+  MIT): the JavaScript engine of the station scripts (`crates/script`), linked as a library.
 
 ## FDK AAC (`third_party/fdk-aac-dab/`)
 

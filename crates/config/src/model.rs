@@ -1249,6 +1249,12 @@ pub struct Dls {
     pub silence_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silence_after_s: Option<u32>,
+    /// The station's own script (JavaScript): `function dls(ctx)` makes the text, or texts in
+    /// turn, out of the song, the next one, the time and what it reads from the web
+    /// (docs/CONFIG.md). Instead of the text made here while it gives one. Its braces are its
+    /// own: the variables of the texts come to it in `ctx.vars`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
     /// Settings an import found and DABforge has no place for: kept as they were.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub legacy: BTreeMap<String, String>,

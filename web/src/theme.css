@@ -3361,3 +3361,69 @@ textarea.toml {
   font-size: 12.5px;
   color: var(--muted);
 }
+
+/* ---------- the script of a station's text ---------- */
+
+.script-tools {
+  display: flex;
+  justify-content: flex-end;
+  margin: 8px 0;
+}
+
+.script-host {
+  height: 380px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.script-try input {
+  width: 220px;
+}
+
+.script-result {
+  display: grid;
+  gap: 8px;
+}
+
+.script-texts {
+  display: grid;
+  gap: 6px;
+}
+
+.script-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.script-text small {
+  color: var(--muted);
+}
+
+.script-log {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 260px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--field);
+  font-family: var(--mono-font);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.aside-row .song-name {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.aside-row .song-name.ready {
+  color: var(--ok);
+}

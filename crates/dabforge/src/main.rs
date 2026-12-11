@@ -13,6 +13,7 @@ mod muxrt;
 mod outputs;
 mod preview;
 mod runtime;
+mod scripts;
 mod server;
 mod update;
 mod watch;
@@ -402,6 +403,7 @@ fn report(cfg: &Config) -> usize {
     }
     let mut issues = validate::validate(cfg);
     issues.extend(validate::missing_files(cfg));
+    issues.extend(scripts::issues(cfg));
     let errors = issues.iter().filter(|i| i.level == Level::Error).count();
     for i in &issues {
         let tag = match i.level {

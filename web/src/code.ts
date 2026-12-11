@@ -94,6 +94,11 @@ export class CodeEditor {
     this.view.setState(st)
   }
 
+  /** The text shown now. */
+  text() {
+    return this.view.state.doc.toString()
+  }
+
   /** A file closed: its state goes. */
   forget(path: string) {
     this.states.delete(path)

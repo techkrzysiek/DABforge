@@ -102,6 +102,14 @@ export interface OutputView {
   airAfterS?: number | null
   /** the last slide sent ahead was whole so many seconds before its song (negative: after) */
   aheadS?: number | null
+  /** why the station's script gives no text now (the text made from the song goes out then) */
+  scriptError?: string | null
+  /** what the script wrote with console.log, newest last */
+  scriptLog?: string[]
+  /** the addresses the script reads: [address, HTTP status or 0, error] */
+  scriptReads?: [string, number, string | null][]
+  /** when the script asked to be called besides the changes ("every 5 s", "cron 0 * * * *") */
+  scriptPlan?: string[]
 }
 
 export interface SubView {

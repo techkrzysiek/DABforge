@@ -107,7 +107,8 @@ fn walk(v: &mut toml::Value, f: &mut impl FnMut(&mut String)) {
     match v {
         toml::Value::String(s) => f(s),
         toml::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, f)),
-        toml::Value::Table(t) => t.iter_mut().for_each(|(_, x)| walk(x, f)),
+        // a script has braces of its own (JavaScript): the variables come to it in its ctx
+        toml::Value::Table(t) => t.iter_mut().filter(|(k, _)| k.as_str() != "script").for_each(|(_, x)| walk(x, f)),
         _ => {}
     }
 }
@@ -176,5 +177,14 @@ mod tests {
         assert_eq!((e.prefix.as_deref(), e.texts.as_slice(), e.song_hold_s), (Some("On 5A:"), ["One".to_string(), "plain".to_string()].as_slice(), Some(20)));
         let plain = crate::Dls { station_text: Some("{station}, {bitrate} kbps".into()), ..Default::default() };
         assert!(!differ_by_mux(&plain), "the station's own variables are the same on every mux");
+    }
+
+    #[test]
+    fn a_script_keeps_its_braces() {
+        let script = "function dls(ctx) { const station = 'x'; return `${station} on {channel}` }";
+        let dls = crate::Dls { script: Some(script.into()), texts: vec!["{channel}".into()], ..Default::default() };
+        assert_eq!(named_in(&dls), ["channel"]);
+        let e = expanded(&dls, &vars(&[("channel", "5A"), ("station", "One")]));
+        assert_eq!((e.script.as_deref(), e.texts.as_slice()), (Some(script), ["5A".to_string()].as_slice()));
     }
 }

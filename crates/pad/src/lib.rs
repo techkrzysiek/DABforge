@@ -118,6 +118,8 @@ impl PadEncoder {
             return;
         }
         self.packetizer.drop_pending(&[mot::APPTYPE_START, packetizer::APPTYPE_DGLI]);
+        // what was cut short tells nothing of the rate
+        self.pass = None;
         self.next_slide = None;
         self.slide = slide.map(|s| {
             let tid = self.next_tid;

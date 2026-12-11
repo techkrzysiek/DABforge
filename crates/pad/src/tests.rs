@@ -192,3 +192,18 @@ fn a_new_slide_drops_the_held_one() {
     assert!(rx.objects.iter().any(|o| o.body == other));
     assert!(!rx.objects.iter().any(|o| o.body == held));
 }
+
+#[test]
+fn a_slide_cut_short_does_not_count_as_fast() {
+    // a PAD of 40 bytes: 38 of X-PAD a frame, 25 frames a second here
+    let mut enc = PadEncoder::new(40).unwrap();
+    let mut rx = Rx::new();
+    let mut t = Instant::now();
+    for seed in 0..6 {
+        enc.set_slide(Slide::new(jpeg_body(15000, seed), SlideParams::default()));
+        run_from(&mut enc, &mut rx, &mut t, 60);
+    }
+    run_from(&mut enc, &mut rx, &mut t, 1500);
+    let r = enc.slide_rate().unwrap();
+    assert!(r > 300.0 && r <= 38.0 * 25.0, "{r} bytes a second");
+}

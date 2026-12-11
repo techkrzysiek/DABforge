@@ -140,6 +140,7 @@ rotate_s = 12
 silence_text = "Back soon"   # sent instead of everything else after silence_after_s of silence
 silence_after_s = 60
 dl_plus = true               # tags artist and title; texts that are no song go out as "no item"
+# script = "..."            # JavaScript that writes the text (docs/SCRIPTS.md)
 
 [station.sls]
 style = "split"              # the look of the song slide, built in or a web page (docs/LOOKS.md)
@@ -200,6 +201,29 @@ address or read from a file (`url`, `file`), so a playout can write `{channel}` 
 There the variables stand for the first mux that takes the station that way. A name in braces that
 is no variable goes on air as it is written, and `dabforge check` says so. For a station given to
 a partner the variables of the mux are empty.
+
+### The text from a script
+
+`script` is JavaScript that writes the text: its `dls(ctx)` is told the song, the next one, the
+time, the station, and returns a text or texts that take turns. It is called when the song
+changes, at every turn of the texts, when it asks (`schedule.every(10)`, `schedule.cron("0 * * * *",
+"hourly")`), when a web address it reads answers anew (`http.get`) and when an action is pushed for
+the station (`POST /api/nowplaying/<station>/action`). In the web UI: Radio text, A script, with a
+**Try** button.
+
+```toml
+[station.dls]
+script = '''
+function dls(ctx) {
+  if (!ctx.song) return ctx.station.name
+  const out = [`${ctx.song.artist} - ${ctx.song.title}`]
+  if (ctx.next) out.push(`Next: ${ctx.next.artist} - ${ctx.next.title}`)
+  return out
+}
+'''
+```
+
+All of it, with examples: [SCRIPTS.md](SCRIPTS.md).
 
 ## Mux
 

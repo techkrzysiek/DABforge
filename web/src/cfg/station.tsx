@@ -7,7 +7,9 @@ import { CUS } from '../CuMap'
 import { getAt, slug, useEd, type J, type Path } from '../cfgkit'
 import { Detail } from '../layout'
 import type { Data } from '../pages'
+import type { OutputView } from '../types'
 import { CHANNELS, FILTERS, cuOf, nextSubch, planOf } from './model'
+import { SCRIPT_STARTER, ScriptRows } from './script'
 import { Card, ChipsF, ColorF, NumF, OptToggle, ProtSel, RatePad, Row, Seg, TextF, TogF, Toggle, VarsRow, putPad, riskyCarriage } from './ui'
 
 type Go = (page: string) => void
@@ -172,6 +174,7 @@ const TEXT_SOURCES: [string, string, string][] = [
   ['song', 'Song and my texts', 'DABforge writes it from the song playing and the texts below'],
   ['url', "Station's generator", 'ready text fetched from a web address, sent as it is'],
   ['file', 'A file', 'ready text read from a file on this server, sent as it is'],
+  ['script', 'A script', 'JavaScript writes it: from the song, the time, the web, actions'],
 ]
 
 /** In what order the texts go out, drawn to scale. */
@@ -198,11 +201,13 @@ function TextTimeline({ d, source }: { d: J; source: string }) {
 }
 
 /** The text settings of a station, or of a station in one mux. */
-export function TextRowsOf({ p, station, problem, fileTexts }: { p: Path; station: string; problem?: string | null; fileTexts?: string[] }) {
+export function TextRowsOf({ p, station, problem, fileTexts, sourceId = '', live }: { p: Path; station: string; problem?: string | null; fileTexts?: string[]; sourceId?: string; live?: OutputView }) {
   const { cfg, apply } = useEd()
   const d = getAt(cfg, p) ?? {}
-  const source = d.url != null ? 'url' : d.file != null ? 'file' : 'song'
-  const choose = (k: string) =>
+  const source = d.script != null ? 'script' : d.url != null ? 'url' : d.file != null ? 'file' : 'song'
+  const choose = (k: string) => {
+    const written = (d.script ?? '').trim() !== '' && d.script !== SCRIPT_STARTER
+    if (source === 'script' && k !== 'script' && written && !confirm('Leave the script? It is dropped (Undo brings it back).')) return
     apply((c) => {
       const x = getAt(c, p)
       if (k !== 'url') {
@@ -211,7 +216,10 @@ export function TextRowsOf({ p, station, problem, fileTexts }: { p: Path; statio
       } else if (x.url == null) x.url = ''
       if (k !== 'file') delete x.file
       else if (x.file == null) x.file = ''
+      if (k !== 'script') delete x.script
+      else if (x.script == null) x.script = SCRIPT_STARTER
     })
+  }
   const silence = d.silence_text != null
   return (
     <>
@@ -228,6 +236,7 @@ export function TextRowsOf({ p, station, problem, fileTexts }: { p: Path; statio
           <TextF p={[...p, 'file']} ph="/data/dls.txt" />
         </Row>
       )}
+      {source === 'script' && <ScriptRows p={p} source={sourceId} live={live} />}
       {source === 'song' && (
         <>
           <Row label="Before the song" hint='e.g. "Now playing:"'>
@@ -238,7 +247,11 @@ export function TextRowsOf({ p, station, problem, fileTexts }: { p: Path; statio
           </Row>
         </>
       )}
-      <Row label={source === 'song' ? 'My texts' : 'More texts'} hint={source === 'song' ? 'shown in turn after the song' : 'optional, shown in turn after that text'} wide>
+      <Row
+        label={source === 'song' ? 'My texts' : source === 'script' ? 'Texts for the script' : 'More texts'}
+        hint={source === 'song' ? 'shown in turn after the song' : source === 'script' ? 'the script gets them in ctx.texts' : 'optional, shown in turn after that text'}
+        wide
+      >
         <TextRows p={[...p, 'texts']} ph="Text us: 123 456 789" />
       </Row>
       {d.texts_file != null && (
@@ -256,7 +269,7 @@ export function TextRowsOf({ p, station, problem, fileTexts }: { p: Path; statio
       )}
       <div className="set-row wide">
         <div className="sentence">
-          {source === 'song' ? (
+          {source === 'song' || source === 'script' ? (
             <>
               A new song stays for <NumF p={[...p, 'song_hold_s']} ph="30" min={0} /> s, then the texts take turns, a new one every <NumF p={[...p, 'rotate_s']} ph="12" min={2} /> s.
             </>
@@ -271,7 +284,7 @@ export function TextRowsOf({ p, station, problem, fileTexts }: { p: Path; statio
             </>
           )}
         </div>
-        <TextTimeline d={d} source={source} />
+        {source !== 'script' && <TextTimeline d={d} source={source} />}
       </div>
       <div className="set-row">
         <div className="set-label">
@@ -324,7 +337,7 @@ export function TextRowsOf({ p, station, problem, fileTexts }: { p: Path; statio
             <TextF p={[...p, 'texts_file']} opt ph="/data/texts.txt" />
           </Row>
         )}
-        {source === 'song' && (
+        {(source === 'song' || source === 'script') && (
           <Row label="Clean-ups" hint="taken out of artist and title">
             <ChipsF p={[...p, 'filters']} options={FILTERS} />
           </Row>
@@ -340,7 +353,11 @@ export function TextCard({ p, st, d }: { p: Path; st: J; d: Data }) {
   const fileTexts = d.outputs.find((o) => o.source === st.id && o.fileTexts?.length)?.fileTexts ?? (d.outputs.some((o) => o.source === st.id) ? [] : undefined)
   return (
     <Card id="text" title="Radio text (DLS)" note="The scrolling text on the radio display." right={<OptToggle p={p} make={() => ({ dl_plus: true })} />}>
-      {st.dls ? <TextRowsOf p={p} station={st.label} problem={problem} fileTexts={fileTexts} /> : <Row label="No text is sent." hint="Switch it on to send the song and your texts." />}
+      {st.dls ? (
+        <TextRowsOf p={p} station={st.label} problem={problem} fileTexts={fileTexts} sourceId={st.id} live={d.outputs.find((o) => o.source === st.id)} />
+      ) : (
+        <Row label="No text is sent." hint="Switch it on to send the song and your texts." />
+      )}
     </Card>
   )
 }

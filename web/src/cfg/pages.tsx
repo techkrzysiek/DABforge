@@ -1455,18 +1455,16 @@ export function LoginsPage() {
         {tokens.map((t, k) => {
           const p: Path = ["web", "token", k];
           return (
-            <Row
-              key={k}
-              label={<TextF p={[...p, "name"]} />}
-              hint={
-                t.sha256 === "***"
-                  ? "saved"
-                  : t.sha256
-                    ? "new, saved with the config"
-                    : "no token yet"
-              }
-            >
+            <Row key={k} label={<TextF p={[...p, "name"]} />}>
               <span className="set-inline">
+                {/* beside the controls, not under the name: the row keeps one height */}
+                <span className="hint">
+                  {t.sha256 === "***"
+                    ? "saved"
+                    : t.sha256
+                      ? "new, saved with the config"
+                      : "no token yet"}
+                </span>
                 <SelF
                   p={[...p, "role"]}
                   options={[

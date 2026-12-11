@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 dabforge-config.workspace = true
 dabforge-pad.workspace = true
+dabforge-script.workspace = true
 dabforge-sls.workspace = true
 libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

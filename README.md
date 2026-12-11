@@ -41,6 +41,10 @@ container, a web UI for everything, nothing else to install.
 - **Variables in the texts**: `{channel}`, `{mux}`, `{bitrate}` and others in a radio text or on
   a notice stand for the mux the station is on, so one station says the right channel on each of
   its muxes.
+- **Scripts for the radio text**: a few lines of JavaScript write a station's text from the song,
+  the next one, the time and the web, called on every song, every few seconds, at cron times or
+  on an action pushed by the playout; tried out in the web UI before they go on air
+  ([docs/SCRIPTS.md](docs/SCRIPTS.md)).
 - **Changes while it runs**: a saved change is applied without a restart. What you did not touch
   plays on without a gap; a mux that gets or loses a station tells radios six seconds ahead and
   moves to it (multiplex reconfiguration, EN 300 401 clause 6.5).
@@ -133,6 +137,7 @@ The config is one TOML file, edited in the web UI or by hand: [docs/CONFIG.md](d
 | `crates/config` | the config (TOML), capacity units, validation, stations lowered to what runs |
 | `crates/audio`, `crates/fdk`, `crates/mp2` | stream input, loudness, the AAC and the MP2 encoder |
 | `crates/pad`, `crates/sls`, `crates/content` | radio text, slides, song titles, the programme guide, Journaline |
+| `crates/script` | the scripts of the radio text: JavaScript (QuickJS) in a sandbox, the web addresses they read, cron lines |
 | `crates/mux` | DABforge's own multiplexer (`engine = "builtin"`): FIC, sub-channels, EDI, ETI, ZeroMQ, fragments with Reed-Solomon |
 | `crates/exchange` | stations to and from partners: STI-D over EDI, ZeroMQ, a service cut out of a mux |
 | `crates/monitor` | a mux decoded from its EDI: services, text, slides, levels |

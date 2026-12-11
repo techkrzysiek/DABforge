@@ -79,7 +79,14 @@ fn without_logins(c: &Config) -> Config {
                 }
             }
             serde_json::Value::Array(a) => a.iter_mut().for_each(walk),
-            serde_json::Value::Object(o) => o.values_mut().for_each(walk),
+            serde_json::Value::Object(o) => o.iter_mut().for_each(|(k, v)| {
+                // a script may hold the keys of the addresses it reads
+                if k == "script" && v.is_string() {
+                    *v = serde_json::Value::String("***".into());
+                } else {
+                    walk(v)
+                }
+            }),
             _ => {}
         }
     }
@@ -138,6 +145,7 @@ fn check_view(c: &Config) -> CheckView {
         issues: dabforge_config::validate::validate(c)
             .into_iter()
             .chain(dabforge_config::validate::missing_files(c))
+            .chain(crate::scripts::issues(c))
             .map(|i| IssueView { level: if i.level == dabforge_config::validate::Level::Error { "error" } else { "warning" }, place: i.place, message: i.message })
             .collect(),
         cu: c.lowered().muxes.iter().map(|m| (m.id.clone(), cu_used(m))).collect(),
@@ -917,6 +925,14 @@ struct OutputView {
     air_after_s: Option<f32>,
     /// the last slide sent ahead was whole so many seconds before its song (negative: after)
     ahead_s: Option<f32>,
+    /// why the station's script gives no text now (the text made here goes out then)
+    script_error: Option<String>,
+    /// what the script wrote with console.log, newest last
+    script_log: Vec<String>,
+    /// the addresses the script reads: (address, HTTP status or 0, error)
+    script_reads: Vec<(String, u16, Option<String>)>,
+    /// when the script asked to be called besides the changes
+    script_plan: Vec<String>,
 }
 
 async fn outputs(State(app): State<Arc<App>>) -> Json<Vec<OutputView>> {
@@ -944,6 +960,10 @@ async fn outputs(State(app): State<Arc<App>>) -> Json<Vec<OutputView>> {
                     next_slide: st.next_slide.as_ref().map(|(_, s)| s.to_string()).unwrap_or_default(),
                     air_after_s: st.air_after_s,
                     ahead_s: st.ahead_s,
+                    script_error: st.script_error.clone(),
+                    script_log: st.script_log.iter().cloned().collect(),
+                    script_reads: st.script_reads.clone(),
+                    script_plan: st.script_plan.clone(),
                 }
             })
             .collect(),
@@ -1055,6 +1075,64 @@ async fn push_upcoming(State(app): State<Arc<App>>, Path(source): Path<String>, 
 /// air goes on.
 async fn call_off_upcoming(State(app): State<Arc<App>>, Path(source): Path<String>) -> Response {
     set_upcoming(&app, &source, None)
+}
+
+/// An action for the station's script: its `dls(ctx)` is called at once with `ctx.event` "action"
+/// and `ctx.action` what was sent (any JSON: a name, a text, ...).
+async fn push_action(State(app): State<Arc<App>>, Path(source): Path<String>, Json(action): Json<serde_json::Value>) -> Response {
+    if action.to_string().len() > 16_384 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "an action is 16 kB at most").into_response();
+    }
+    let run = app.run();
+    let Some(o) = run.outputs.iter().find(|o| o.source == source) else { return StatusCode::NOT_FOUND.into_response() };
+    if !run.outputs.iter().any(|o| o.source == source && o.has_script()) {
+        return (StatusCode::CONFLICT, format!("{source} has no text script")).into_response();
+    }
+    // the outputs of a station share it: each takes the action once
+    o.actions.lock().push(action);
+    StatusCode::ACCEPTED.into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct ScriptTry {
+    /// the station whose `ctx` it gets (a made-up one when it does not run)
+    #[serde(default)]
+    source: String,
+    script: String,
+    /// the event it is called for ("song" when left out)
+    #[serde(default)]
+    event: Option<String>,
+    /// for "cron": the name of the job
+    #[serde(default)]
+    job: Option<String>,
+    /// for "action": what was pushed
+    #[serde(default)]
+    action: Option<serde_json::Value>,
+}
+
+const SCRIPT_EVENTS: [&str; 11] = ["start", "song", "item", "next", "text", "silence", "data", "rotate", "every", "cron", "action"];
+
+/// A script tried out on what its station has now: what would go on air, its log and its errors.
+/// For admins only (it may read the web).
+async fn try_script(State(app): State<Arc<App>>, Json(t): Json<ScriptTry>) -> Response {
+    let event = t.event.clone().unwrap_or_else(|| "song".into());
+    if !SCRIPT_EVENTS.contains(&event.as_str()) {
+        return (StatusCode::BAD_REQUEST, format!("event: one of {}", SCRIPT_EVENTS.join(", "))).into_response();
+    }
+    let (ctx, dl_plus) = {
+        let run = app.run();
+        let out = run.outputs.iter().find(|o| o.source == t.source);
+        (out.and_then(|o| o.status.lock().ctx.clone()).unwrap_or_else(dabforge_content::sample_ctx), out.is_none_or(|o| o.dl_plus()))
+    };
+    let more = match event.as_str() {
+        "cron" => serde_json::json!({ "job": t.job.clone().unwrap_or_default() }),
+        "action" => serde_json::json!({ "action": t.action.clone().unwrap_or(serde_json::Value::Null) }),
+        _ => serde_json::Value::Null,
+    };
+    match tokio::task::spawn_blocking(move || dabforge_content::try_script(&t.script, ctx, &event, more, dl_plus)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "the try failed").into_response(),
+    }
 }
 
 fn set_upcoming(app: &App, source: &str, up: Option<dabforge_content::Upcoming>) -> Response {
@@ -1281,6 +1359,8 @@ pub async fn serve(app: Arc<App>) -> anyhow::Result<()> {
         .route("/api/output/{source}/{output}/history/{i}", get(history_slide))
         .route("/api/nowplaying/{source}", axum::routing::post(push_now_playing))
         .route("/api/nowplaying/{source}/next", axum::routing::post(push_upcoming).delete(call_off_upcoming))
+        .route("/api/nowplaying/{source}/action", axum::routing::post(push_action))
+        .route("/api/script/try", axum::routing::post(try_script))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/config/check", axum::routing::post(check_config))
         .route("/api/config/toml", get(get_config_toml).put(put_config_toml))
@@ -1327,6 +1407,7 @@ inputs = ["https://user:secret@stream.example/one", "https://backup.example/one"
 
 [station.dls]
 url = "https://titles:secret@titler.example/dls"
+script = "function dls(ctx) { return http.get('https://api.example/now', { headers: { 'X-Key': 'secret' } }) ? 'a' : 'b' }"
 "#;
 
     #[test]
@@ -1348,6 +1429,7 @@ url = "https://titles:secret@titler.example/dls"
         }
         assert!(shown.contains("https://***@stream.example/one") && shown.contains("https://backup.example/one"));
         assert!(shown.contains("https://***@titler.example/dls"));
+        assert_eq!(for_others.stations[0].dls.as_ref().and_then(|d| d.script.as_deref()), Some("***"));
         assert_eq!(for_others.stations.len(), 1, "the rest of the config is as it was");
 
         // what an admin saves keeps the secrets that came back as "***"

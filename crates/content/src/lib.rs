@@ -16,8 +16,10 @@ use std::time::{Duration, Instant, SystemTime};
 use dabforge_config::{Dls, Sls};
 use dabforge_pad::dls::content;
 use dabforge_pad::{Label, PadEncoder, Slide, SlideParams};
+use dabforge_script::{Cron, Engine, Fetcher, When};
 use dabforge_sls::{Assets, Style};
 use parking_lot::Mutex;
+use serde_json::{json, Value};
 
 pub use nowplaying::{Item, PushSlot, Source, Upcoming, UpcomingSlot};
 
@@ -48,12 +50,311 @@ pub struct Status {
     pub air_after_s: Option<f32>,
     /// the last slide sent ahead was whole so many seconds before its song started (negative: after)
     pub ahead_s: Option<f32>,
+    /// why the station's script gives no text now (the text made here goes out then)
+    pub script_error: Option<String>,
+    /// what the script wrote with console.log and what it was refused, newest last, at most 50
+    pub script_log: std::collections::VecDeque<String>,
+    /// the addresses the script reads and how each answered last (address, HTTP status or 0, error)
+    pub script_reads: Vec<(String, u16, Option<String>)>,
+    /// when the script asked to be called besides the changes ("every 5 s", "cron 0 * * * *")
+    pub script_plan: Vec<String>,
+    /// what a script would be told now (`ctx`), for trying one out in the web UI; once a second
+    pub ctx: Option<Value>,
 }
 
 /// A slide sent ahead of its song is whole about so many seconds before the song starts.
 const AHEAD_MARGIN_S: f32 = 4.0;
 /// A song the playout said comes next and that did not start so long after its time is given up.
 const NEXT_GIVE_UP: Duration = Duration::from_secs(30);
+/// A song said to come next is on its way to the air this long before its time at the playout.
+const IN_FLIGHT: Duration = Duration::from_secs(5);
+
+/// The station's script (`dls.script`) as it runs.
+struct Script {
+    source: String,
+    /// started at its first call, from the programme's own thread
+    engine: Option<Engine>,
+    started: bool,
+    fetcher: Fetcher,
+    /// the texts it gave last, each with how long it stays; None: the text made here goes out
+    texts: Option<Vec<(Label, Option<u32>)>>,
+    /// the next song it was told of last: a change calls it again
+    next_seen: Option<(String, String)>,
+    /// a call every so often, as it asked (`schedule.every`), and when the next one is
+    every: Option<Duration>,
+    every_next: Instant,
+    /// its cron lines as it gave them (line, name), and those read
+    cron_specs: Vec<(String, String)>,
+    cron: Vec<(Cron, String, String)>,
+    /// the local minute its cron lines were looked at last
+    cron_minute: Option<(i32, i32, i32, i32)>,
+}
+
+impl Script {
+    fn new(source: String) -> Script {
+        Script {
+            source,
+            engine: None,
+            started: false,
+            fetcher: Fetcher::new(),
+            texts: None,
+            next_seen: None,
+            every: None,
+            every_next: Instant::now(),
+            cron_specs: Vec::new(),
+            cron: Vec::new(),
+            cron_minute: None,
+        }
+    }
+
+    /// The names of its cron jobs due in this minute; each minute once, not the one it started in.
+    fn cron_due(&mut self, when: When, minute: (i32, i32, i32, i32)) -> Vec<String> {
+        if self.cron_minute == Some(minute) {
+            return Vec::new();
+        }
+        let first = self.cron_minute.replace(minute).is_none();
+        if first {
+            return Vec::new();
+        }
+        self.cron.iter().filter(|(c, _, _)| c.matches(&when)).map(|(_, _, name)| name.clone()).collect()
+    }
+
+    /// What it asks for after a call: a call every so often, cron jobs. Says what does not read.
+    fn plan(&mut self, schedule: &dabforge_script::Schedule, now: Instant) -> Vec<String> {
+        let every = (schedule.every_s > 0.0).then(|| Duration::from_secs_f64(schedule.every_s.clamp(1.0, 86_400.0)));
+        if every != self.every {
+            self.every = every;
+            self.every_next = now + every.unwrap_or_default();
+        }
+        let mut refused = Vec::new();
+        if schedule.cron != self.cron_specs {
+            self.cron_specs = schedule.cron.clone();
+            self.cron.clear();
+            for (spec, name) in schedule.cron.iter().take(20) {
+                match Cron::parse(spec) {
+                    Ok(c) => self.cron.push((c, spec.clone(), name.clone())),
+                    Err(e) => refused.push(format!("schedule.cron: {e}")),
+                }
+            }
+        }
+        refused
+    }
+
+    /// What it asks for, in words (for the web UI).
+    fn plan_text(&self) -> Vec<String> {
+        let every = self.every.map(|e| format!("every {} s", e.as_secs_f64()));
+        let cron = self.cron.iter().map(|(_, spec, name)| if name == spec { format!("cron {spec}") } else { format!("cron {spec} ({name})") });
+        every.into_iter().chain(cron).collect()
+    }
+}
+
+/// Actions pushed for the script of a station (`POST /api/nowplaying/<source>/action`): every
+/// output of the station takes each one once, by its number.
+#[derive(Debug, Default)]
+pub struct Actions {
+    last: u64,
+    list: std::collections::VecDeque<(u64, Value)>,
+}
+
+pub type ActionSlot = Arc<Mutex<Actions>>;
+
+impl Actions {
+    pub fn push(&mut self, action: Value) {
+        self.last += 1;
+        self.list.push_back((self.last, action));
+        while self.list.len() > 20 {
+            self.list.pop_front();
+        }
+    }
+
+    fn after(&self, seen: u64) -> Vec<(u64, Value)> {
+        self.list.iter().filter(|(n, _)| *n > seen).cloned().collect()
+    }
+}
+
+/// The names a script gives the parts of its text (`tags: { host: "Anna" }`), and their DL Plus
+/// content types.
+const TAGS: [(&str, u8); 12] = [
+    ("artist", content::ITEM_ARTIST),
+    ("title", content::ITEM_TITLE),
+    ("album", content::ITEM_ALBUM),
+    ("station", content::STATIONNAME_LONG),
+    ("station_short", content::STATIONNAME_SHORT),
+    ("programme", content::PROGRAMME_NOW),
+    ("host", content::PROGRAMME_HOST),
+    ("url", content::INFO_URL),
+    ("phone", content::PHONE_HOTLINE),
+    ("studio_phone", content::PHONE_STUDIO),
+    ("sms", content::SMS_STUDIO),
+    ("email", content::EMAIL_HOTLINE),
+];
+
+fn tag_type(name: &str) -> Option<u8> {
+    TAGS.iter().find(|(n, _)| *n == name).map(|(_, ct)| *ct)
+}
+
+fn tag_name(content_type: u8) -> &'static str {
+    TAGS.iter().find(|(_, ct)| *ct == content_type).map(|(n, _)| *n).unwrap_or("other")
+}
+
+/// The texts of what a script returned: a text, a list of them (`"text"` or `{ text, hold_s,
+/// tags }`), or null for the text made here. `song`: the song playing, tagged where a text names it.
+fn script_texts_of(out: &Value, song: Option<&Item>, dl_plus: bool, toggle: bool) -> Option<Vec<(Label, Option<u32>)>> {
+    let one = |v: &Value| -> Option<(Label, Option<u32>)> {
+        let (text, stays, tags) = match v {
+            Value::Null => return None,
+            Value::String(s) => (s.clone(), None, None),
+            Value::Object(o) => (
+                match o.get("text") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ => String::new(),
+                },
+                o.get("hold_s").and_then(Value::as_f64).map(|s| s.clamp(2.0, 3600.0) as u32),
+                o.get("tags"),
+            ),
+            other => (other.to_string(), None, None),
+        };
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then(|| (script_label(&text, tags, song, dl_plus, toggle), stays))
+    };
+    match out {
+        Value::Null => None,
+        Value::Array(a) => Some(a.iter().filter_map(one).collect()),
+        v => Some(one(v).into_iter().collect()),
+    }
+}
+
+/// A text of a script with its DL Plus tags: what `tags` names (`{ host: "Anna" }` tags "Anna" in
+/// the text), and the artist and the title of the song playing where the text names them
+/// (`tags: false`: none).
+fn script_label(text: &str, tags: Option<&Value>, song: Option<&Item>, dl_plus: bool, toggle: bool) -> Label {
+    if !dl_plus {
+        return Label::text(text);
+    }
+    let mut found = Vec::new();
+    if let Some(Value::Object(o)) = tags {
+        for (name, value) in o {
+            if let (Some(ct), Some(value)) = (tag_type(name), value.as_str()) {
+                place_tag(&mut found, text, value, ct);
+            }
+        }
+    }
+    if let Some(i) = song.filter(|i| i.is_song() && tags != Some(&Value::Bool(false))) {
+        for (value, ct) in [(&i.artist, content::ITEM_ARTIST), (&i.title, content::ITEM_TITLE)] {
+            if !found.iter().any(|(_, _, c)| *c == ct) {
+                place_tag(&mut found, text, value, ct);
+            }
+        }
+    }
+    found.sort_unstable();
+    let running = found.iter().any(|(_, _, c)| matches!(*c, content::ITEM_ARTIST | content::ITEM_TITLE | content::ITEM_ALBUM));
+    let mut parts: Vec<(&str, Option<u8>)> = Vec::new();
+    let mut at = 0;
+    for (start, end, ct) in &found {
+        parts.push((&text[at..*start], None));
+        parts.push((&text[*start..*end], Some(*ct)));
+        at = *end;
+    }
+    parts.push((&text[at..], None));
+    Label::from_parts(&parts, toggle, running)
+}
+
+/// What a script is told when it is tried out with no station running: a song, the one after it,
+/// the time.
+pub fn sample_ctx() -> Value {
+    let tm = local_tm();
+    json!({
+        "song": { "artist": "An Artist", "title": "A Song", "duration_s": 215, "playing_s": 40, "cover_url": null },
+        "item": { "artist": "An Artist", "title": "A Song", "duration_s": 215, "playing_s": 40, "cover_url": null },
+        "next": { "artist": "Another Artist", "title": "Another Song", "in_s": 175.0 },
+        "recent": [{ "artist": "Someone", "title": "Before" }],
+        "station": { "name": "Radio One", "short": "One", "text": null },
+        "vars": { "station": "Radio One", "station_short": "One", "channel": "11C" },
+        "texts": [],
+        "url_text": null,
+        "silent_s": 0,
+        "time": time_of(&tm),
+    })
+}
+
+fn time_of(tm: &libc::tm) -> Value {
+    json!({
+        "hour": tm.tm_hour, "minute": tm.tm_min, "second": tm.tm_sec,
+        "weekday": if tm.tm_wday == 0 { 7 } else { tm.tm_wday },
+        "day": tm.tm_mday, "month": tm.tm_mon + 1, "year": tm.tm_year + 1900,
+        "clock": format!("{:02}:{:02}", tm.tm_hour, tm.tm_min),
+        "date": format!("{:02}.{:02}.{}", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900),
+    })
+}
+
+/// A script tried out on `ctx` (what a station's programme would tell it now, else
+/// `sample_ctx`), for the web UI: the texts as radios get them, with their tags, and the log,
+/// the error, what it asks for, what it read. The addresses it reads are read at once, and it is
+/// called again with their answers.
+pub fn try_script(source: &str, mut ctx: Value, event: &str, more: Value, dl_plus: bool) -> Value {
+    if let Value::Object(c) = &mut ctx {
+        c.insert("event".into(), json!(event));
+        if let Value::Object(m) = more {
+            c.extend(m);
+        }
+    }
+    let sandbox = match dabforge_script::Sandbox::load(source) {
+        Ok(s) => s,
+        Err(e) => return json!({ "error": e, "ctx": ctx }),
+    };
+    let mut reply = sandbox.call("dls", &ctx, &json!({}));
+    let mut reads = Vec::new();
+    if reply.error.is_none() && !reply.wanted.is_empty() {
+        let (answers, report) = dabforge_script::fetch_now(&reply.wanted);
+        reads = report;
+        let mut log = std::mem::take(&mut reply.log);
+        reply = sandbox.call("dls", &ctx, &answers);
+        log.append(&mut reply.log);
+        reply.log = log;
+    }
+    let song = ctx.get("song").filter(|s| s.is_object()).map(|s| Item {
+        artist: s["artist"].as_str().unwrap_or_default().into(),
+        title: s["title"].as_str().unwrap_or_default().into(),
+        ..Default::default()
+    });
+    let texts = if reply.error.is_none() { script_texts_of(&reply.out, song.as_ref(), dl_plus, false) } else { None };
+    let texts = texts.map(|t| {
+        t.iter()
+            .map(|(l, stays)| {
+                let ebu = dabforge_pad::charset::to_ebu_latin(&l.text);
+                let max = dabforge_pad::dls::MAX_LEN;
+                let tags: Vec<Value> = l.tags.iter().map(|t| json!({ "kind": tag_name(t.content_type), "text": l.text.chars().skip(usize::from(t.start)).take(usize::from(t.length_marker) + 1).collect::<String>() })).collect();
+                json!({ "text": l.text, "onAir": dabforge_pad::charset::from_ebu_latin(&ebu[..ebu.len().min(max)]), "bytes": ebu.len(), "cut": ebu.len() > max, "holdS": stays, "song": l.item_running, "tags": tags })
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut plan = Script::new(String::new());
+    let refused = reply.schedule.as_ref().map(|s| plan.plan(s, Instant::now())).unwrap_or_default();
+    let mut log = reply.log;
+    log.extend(refused);
+    json!({
+        "texts": texts,
+        "error": reply.error,
+        "log": log,
+        "plan": plan.plan_text(),
+        "reads": reads.iter().map(|(url, status, error)| json!({ "url": url, "status": status, "error": error })).collect::<Vec<_>>(),
+        "ctx": ctx,
+    })
+}
+
+/// Places a DL Plus tag on the first `value` in `text` that no tag holds yet (at most four).
+fn place_tag(found: &mut Vec<(usize, usize, u8)>, text: &str, value: &str, content_type: u8) {
+    if value.is_empty() || found.len() >= 4 {
+        return;
+    }
+    if let Some(start) = text.find(value) {
+        let end = start + value.len();
+        if !found.iter().any(|(s, e, _)| start < *e && *s < end) {
+            found.push((start, end, content_type));
+        }
+    }
+}
 
 /// The slide of the song that comes next.
 struct NextSlide {
@@ -159,6 +460,17 @@ pub struct Programme {
     /// what was in it the last time (a change is acted on)
     upcoming_seen: Option<Upcoming>,
     next: Option<NextSlide>,
+    /// the song said to come after the one whose slide is on its way
+    following: Option<Upcoming>,
+    /// the station's script, when it has one
+    script: Option<Script>,
+    /// the songs before this one, the latest first (for the script)
+    past: std::collections::VecDeque<Item>,
+    /// actions pushed for the script, and the number of the last one it was called with
+    actions: Option<ActionSlot>,
+    actions_seen: u64,
+    /// when `status.ctx` was written last
+    ctx_at: Option<Instant>,
     /// seconds from the start of a song at the playout to its start on air here: measured on the
     /// songs before, else guessed from the delay of the sound
     air_after_s: f32,
@@ -254,6 +566,7 @@ impl Programme {
                 slot
             })
         });
+        let script = dls.script.clone().filter(|s| !s.trim().is_empty()).map(Script::new);
         Self {
             vars: Default::default(),
             dls,
@@ -289,8 +602,14 @@ impl Programme {
             upcoming: None,
             upcoming_seen: None,
             next: None,
+            following: None,
             air_after_s: 0.0,
             air_after_measured: false,
+            script,
+            past: Default::default(),
+            actions: None,
+            actions_seen: 0,
+            ctx_at: None,
         }
     }
 
@@ -301,6 +620,12 @@ impl Programme {
     pub fn upcoming(&mut self, slot: UpcomingSlot, air_after_s: f32) {
         self.upcoming = Some(slot);
         self.air_after_s = air_after_s.max(0.0);
+    }
+
+    /// Where actions for the station's script are pushed: the ones pushed from now on reach it.
+    pub fn actions(&mut self, slot: ActionSlot) {
+        self.actions_seen = slot.lock().last;
+        self.actions = Some(slot);
     }
 
     /// What `{channel}` and the other variables stand for in texts that come while the station
@@ -406,6 +731,10 @@ impl Programme {
 
     /// Labels in rotation now: the item (if any), then the texts.
     fn frames(&self) -> Vec<Label> {
+        // the station's script, while it gives texts
+        if let Some(texts) = self.script.as_ref().and_then(|s| s.texts.as_ref()) {
+            return texts.iter().map(|(l, _)| l.clone()).collect();
+        }
         let mut out = Vec::new();
         if let Some(t) = self.silence_now() {
             return vec![self.text_label(t)];
@@ -499,10 +828,12 @@ impl Programme {
         self.draw_song(item, cover.as_ref(), recent.into_iter().collect())
     }
 
-    /// Bytes a second slides go out at: as measured, else what the PAD gives less the labels.
+    /// Bytes a second slides go out at: as measured, else what the PAD gives less the labels; never
+    /// more than the X-PAD carries.
     fn slide_rate(&self) -> f32 {
         let pad = self.pad.lock();
-        pad.slide_rate().filter(|r| *r > 1.0).unwrap_or_else(|| pad.pad_len().saturating_sub(4).max(1) as f32 * self.pad_frames * 0.75)
+        let most = pad.pad_len().saturating_sub(2).max(1) as f32 * self.pad_frames;
+        pad.slide_rate().filter(|r| *r > 1.0).unwrap_or(most * 0.75).min(most)
     }
 
     /// A slide is held back now for the song that comes next.
@@ -558,13 +889,24 @@ impl Programme {
         if up != self.upcoming_seen {
             self.upcoming_seen = up.clone();
             match up {
-                None => self.drop_next(),
+                // called off: the song said last (the one after the song on its way, if any)
+                None => {
+                    if self.following.take().is_none() {
+                        self.drop_next();
+                    }
+                }
                 Some(u) => {
                     let item = self.filtered(u.item);
                     let playing = self.item.as_ref().is_some_and(|i| i.same_song(&item));
                     // a jingle or the song playing now (a playout telling it again) changes nothing
                     if item.is_song() && !playing {
                         match self.next.as_mut() {
+                            // the song on its way to the air (started at the playout, or its slide
+                            // going ahead) keeps its slide: a playout names the song after it as
+                            // soon as it starts there, seconds before it starts here
+                            Some(n) if !n.item.same_song(&item) && (n.held || now + IN_FLIGHT >= n.at) => {
+                                self.following = Some(Upcoming { item, at: u.at });
+                            }
                             Some(n) if n.item.same_song(&item) => {
                                 // its time moved: what went ahead waits for it, unless far longer
                                 let later = u.at.saturating_duration_since(n.at);
@@ -577,11 +919,18 @@ impl Programme {
                             }
                             _ => {
                                 self.drop_next();
+                                self.following = None;
                                 self.next = Some(NextSlide { item, at: u.at, jpeg: None, held: false, ready_at: None });
                             }
                         }
                     }
                 }
+            }
+        }
+        // the song said after the one that was on its way comes next once that one is settled
+        if self.next.is_none() {
+            if let Some(f) = self.following.take().filter(|f| self.item.as_ref().is_none_or(|i| !i.same_song(&f.item))) {
+                self.next = Some(NextSlide { item: f.item, at: f.at, jpeg: None, held: false, ready_at: None });
             }
         }
         if let Some(n) = self.next.as_ref() {
@@ -688,6 +1037,12 @@ impl Programme {
 
     /// Call a few times a second.
     pub fn tick(&mut self, now: Instant) {
+        // what a script would be told now, for trying one out
+        if self.ctx_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
+            self.ctx_at = Some(now);
+            let ctx = self.script_input(now, "");
+            self.status.lock().ctx = Some(ctx);
+        }
         // texts file
         if let Some(f) = &self.dls.texts_file {
             let m = std::fs::metadata(f).and_then(|m| m.modified()).ok();
@@ -703,7 +1058,8 @@ impl Programme {
             self.status.lock().error = problem;
         }
         let url_text = self.url_text.as_ref().and_then(|m| m.lock().clone()).map(|t| dabforge_config::vars::expand(&t, &self.vars));
-        let silent = self.silence_now().is_some();
+        // a script is told of the silence also without a text for it
+        let silent = self.silence_now().is_some() || (self.script.is_some() && self.silent_s.load(Ordering::Relaxed) >= self.dls.silence_after_s.unwrap_or(60));
         let text_changed = url_text != self.shown_url_text;
         if text_changed || silent != self.was_silent {
             if text_changed {
@@ -714,6 +1070,7 @@ impl Programme {
             self.rotation = 0;
             self.hold_until = now + Duration::from_secs(u64::from(self.dls.song_hold_s.unwrap_or(0)));
             self.next_rotate = now + Duration::from_secs(u64::from(self.dls.rotate_s.unwrap_or(12).max(2)));
+            self.run_script(now, if text_changed { "text" } else { "silence" });
             if let Some(l) = self.frames().into_iter().next() {
                 self.show_label(l);
             }
@@ -755,6 +1112,10 @@ impl Programme {
             if self.item.as_ref() != Some(&item) {
                 self.item_toggle = !self.item_toggle;
             }
+            if let Some(before) = self.item.take().filter(|b| b.is_song() && !b.same_song(&item)) {
+                self.past.push_front(before);
+                self.past.truncate(10);
+            }
             self.item = Some(item.clone());
             self.item_since = now;
             self.status.lock().item = Some(item.clone());
@@ -762,6 +1123,7 @@ impl Programme {
             self.rotation = 0;
             self.hold_until = now + Duration::from_secs(u64::from(self.dls.song_hold_s.unwrap_or(30)));
             self.next_rotate = self.hold_until;
+            self.run_script(now, if item.is_song() { "song" } else { "item" });
             if let Some(l) = self.frames().into_iter().next() {
                 self.show_label(l);
             }
@@ -773,6 +1135,10 @@ impl Programme {
                         // another song than the one said to come next: its slide never shows
                         if other.is_some_and(|n| n.held) {
                             self.pad.lock().abandon_held();
+                        }
+                        // the one said after it came instead: it is no longer to come
+                        if self.following.as_ref().is_some_and(|f| f.item.same_song(&item)) {
+                            self.following = None;
                         }
                         self.song_slide = self.render_song(&item);
                         if self.song_slide.is_some() {
@@ -787,6 +1153,7 @@ impl Programme {
             }
         }
         self.upcoming_tick(now);
+        self.script_on_changes(now);
         // end of the item after its duration (while the next song's slide waits for it, the slide
         // stays)
         if let Some(d) = self.item.as_ref().and_then(|i| i.duration_s).filter(|_| !self.holding()) {
@@ -803,16 +1170,20 @@ impl Programme {
         }
         // rotation
         if now >= self.next_rotate {
+            self.run_script(now, "rotate");
             let frames = self.frames();
+            // a text of the script may say how long it stays
+            let mut stays = None;
             if frames.is_empty() {
                 self.pad.lock().clear_label();
                 self.status.lock().label.clear();
             } else {
                 self.rotation = (self.rotation + 1) % frames.len();
-                let l = frames[if now < self.hold_until { 0 } else { self.rotation }].clone();
-                self.show_label(l);
+                let k = if now < self.hold_until { 0 } else { self.rotation };
+                stays = self.script.as_ref().and_then(|s| s.texts.as_ref()).and_then(|t| t.get(k)).and_then(|(_, s)| *s);
+                self.show_label(frames[k].clone());
             }
-            self.next_rotate = now + Duration::from_secs(u64::from(self.dls.rotate_s.unwrap_or(12).max(2)));
+            self.next_rotate = now + Duration::from_secs(u64::from(stays.unwrap_or(self.dls.rotate_s.unwrap_or(12)).max(2)));
         }
         // the clock look shows the minute: drawn again when it changes
         if self.style.kind == "clock" && self.sls.as_ref().is_some_and(|s| s.template.is_none()) {
@@ -858,6 +1229,153 @@ impl Programme {
             self.song_slide = Some(self.station_slide());
             self.set_slide(self.song_slide.clone(), "station");
         }
+    }
+
+    /// Calls the station's script and keeps what it gave. `event` says why: "start", "song",
+    /// "next", "text", "silence", "data" or "rotate".
+    fn run_script(&mut self, now: Instant, event: &'static str) {
+        self.run_script_with(now, event, Value::Null);
+    }
+
+    /// The same, with more in `ctx` (`{ "job": ... }`, `{ "action": ... }`).
+    fn run_script_with(&mut self, now: Instant, event: &'static str, more: Value) {
+        let Some(mut s) = self.script.take() else { return };
+        let event = if s.started { event } else { "start" };
+        if !s.started {
+            s.started = true;
+            match Engine::start(s.source.clone()) {
+                Ok(e) => s.engine = Some(e),
+                Err(e) => self.script_error(Some(e)),
+            }
+        }
+        if let Some(engine) = s.engine.as_mut() {
+            let mut input = self.script_input(now, event);
+            if let (Value::Object(i), Value::Object(m)) = (&mut input, more) {
+                i.extend(m);
+            }
+            let reply = engine.call("dls", input, s.fetcher.answers(now));
+            let mut refused = s.fetcher.want(&reply.wanted, now);
+            if let Some(schedule) = &reply.schedule {
+                refused.extend(s.plan(schedule, now));
+            }
+            s.texts = if reply.error.is_none() { self.script_texts(&reply.out) } else { None };
+            self.script_error(reply.error);
+            let mut st = self.status.lock();
+            let (h, m, sec) = {
+                let tm = local_tm();
+                (tm.tm_hour, tm.tm_min, tm.tm_sec)
+            };
+            for line in reply.log.into_iter().chain(refused) {
+                st.script_log.push_back(format!("{h:02}:{m:02}:{sec:02} {line}"));
+                if st.script_log.len() > 50 {
+                    st.script_log.pop_front();
+                }
+            }
+            st.script_reads = s.fetcher.report();
+            st.script_plan = s.plan_text();
+        }
+        self.script = Some(s);
+    }
+
+    /// Calls the script again when the next song changed, an address it reads answered anew, an
+    /// action came, or its time came (`schedule.every`, `schedule.cron`); a text on air that
+    /// changed with it goes out at once.
+    fn script_on_changes(&mut self, now: Instant) {
+        let Some(s) = self.script.as_mut().filter(|s| s.started) else { return };
+        let mut calls: Vec<(&'static str, Value)> = Vec::new();
+        let next = self.next.as_ref().map(|n| (n.item.artist.clone(), n.item.title.clone())).or_else(|| self.item.as_ref().and_then(|i| i.next.clone()));
+        if next != s.next_seen {
+            s.next_seen = next;
+            calls.push(("next", Value::Null));
+        }
+        if s.fetcher.take_changed() {
+            calls.push(("data", Value::Null));
+        }
+        if let Some(slot) = &self.actions {
+            for (n, action) in slot.lock().after(self.actions_seen) {
+                self.actions_seen = n;
+                calls.push(("action", json!({ "action": action })));
+            }
+        }
+        if let Some(every) = s.every.filter(|_| now >= s.every_next) {
+            s.every_next = now + every;
+            calls.push(("every", Value::Null));
+        }
+        if !s.cron.is_empty() {
+            let tm = local_tm();
+            let when = When { minute: tm.tm_min as u32, hour: tm.tm_hour as u32, day: tm.tm_mday as u32, month: (tm.tm_mon + 1) as u32, weekday: tm.tm_wday as u32 };
+            for job in s.cron_due(when, (tm.tm_year, tm.tm_yday, tm.tm_hour, tm.tm_min)) {
+                calls.push(("cron", json!({ "job": job })));
+            }
+        }
+        if calls.is_empty() {
+            return;
+        }
+        for (event, more) in calls {
+            self.run_script_with(now, event, more);
+        }
+        let frames = self.frames();
+        if frames.is_empty() {
+            if !self.status.lock().label.is_empty() {
+                self.pad.lock().clear_label();
+                self.status.lock().label.clear();
+            }
+            return;
+        }
+        let k = if now < self.hold_until { 0 } else { self.rotation % frames.len() };
+        if self.status.lock().label != frames[k].text {
+            self.show_label(frames[k].clone());
+        }
+    }
+
+    /// Keeps why the script gives no text (None: it gives one again); said once when it changes.
+    fn script_error(&self, error: Option<String>) {
+        let mut st = self.status.lock();
+        if st.script_error != error {
+            let station = self.vars.get("station").map(String::as_str).unwrap_or("a station");
+            match &error {
+                Some(e) => eprintln!("text script of {station}: {e}; the text made here goes out"),
+                None => eprintln!("text script of {station}: gives its text again"),
+            }
+            st.script_error = error;
+        }
+    }
+
+    /// What the script is told: `ctx` of `dls(ctx)` (docs/CONFIG.md).
+    fn script_input(&self, now: Instant, event: &str) -> Value {
+        let item = self
+            .item
+            .as_ref()
+            .filter(|i| !i.is_empty())
+            .map(|i| json!({ "artist": i.artist, "title": i.title, "duration_s": i.duration_s, "playing_s": now.saturating_duration_since(self.item_since).as_secs(), "cover_url": i.cover_url }));
+        let song = item.clone().filter(|_| self.item.as_ref().is_some_and(Item::is_song));
+        let next = match (&self.next, self.item.as_ref().and_then(|i| i.next.as_ref())) {
+            // when it starts on air: at the playout, then the way to the air
+            (Some(n), _) => {
+                let at = if n.at >= now { n.at.duration_since(now).as_secs_f32() } else { -now.duration_since(n.at).as_secs_f32() };
+                json!({ "artist": n.item.artist, "title": n.item.title, "in_s": ((at + self.air_after_s) * 10.0).round() / 10.0 })
+            }
+            (None, Some((artist, title))) => json!({ "artist": artist, "title": title, "in_s": null }),
+            _ => Value::Null,
+        };
+        let tm = local_tm();
+        json!({
+            "event": event,
+            "song": song,
+            "item": item,
+            "next": next,
+            "recent": self.past.iter().map(|i| json!({ "artist": i.artist, "title": i.title })).collect::<Vec<_>>(),
+            "station": { "name": self.vars.get("station"), "short": self.vars.get("station_short"), "text": self.dls.station_text },
+            "vars": self.vars,
+            "texts": self.dls.texts.iter().chain(self.texts.iter()).collect::<Vec<_>>(),
+            "url_text": self.shown_url_text,
+            "silent_s": self.silent_s.load(Ordering::Relaxed),
+            "time": time_of(&tm),
+        })
+    }
+
+    fn script_texts(&self, out: &Value) -> Option<Vec<(Label, Option<u32>)>> {
+        script_texts_of(out, self.item.as_ref(), self.dls.dl_plus, self.item_toggle)
     }
 
     fn show_label(&self, l: Label) {
@@ -1003,6 +1521,147 @@ mod dls_tests {
 }
 
 #[cfg(test)]
+mod script_tests {
+    use super::*;
+
+    /// A station with a script, its playout pushing the song.
+    fn station(dls: Dls) -> (Programme, PushSlot) {
+        let pad = Arc::new(Mutex::new(PadEncoder::new(40).unwrap()));
+        let slot = PushSlot::default();
+        let source = Source::new(&dabforge_config::NowPlaying::Push, slot.clone());
+        (Programme::new(Some(Dls { dl_plus: true, ..dls }), None, Some(source), pad), slot)
+    }
+
+    fn on_air(p: &Programme) -> Label {
+        p.pad.lock().label().cloned().expect("a label")
+    }
+
+    #[test]
+    fn the_script_writes_the_texts_and_the_song_keeps_its_tags() {
+        let script =
+            "function dls(ctx) {\n  if (!ctx.song) return 'Radio'\n  return [`Now: ${ctx.song.artist} - ${ctx.song.title}`, { text: 'With Anna until ten', tags: { host: 'Anna' }, hold_s: 20 }]\n}";
+        let (mut p, slot) = station(Dls { script: Some(script.into()), song_hold_s: Some(10), rotate_s: Some(5), ..Default::default() });
+        let t0 = Instant::now();
+        p.tick(t0);
+        assert_eq!(p.status.lock().label, "Radio");
+        *slot.lock() = Some(Item::from_line("An Artist - A Song"));
+        p.tick(t0 + Duration::from_secs(1));
+        let l = on_air(&p);
+        assert_eq!(l.text, "Now: An Artist - A Song");
+        assert!(l.item_running);
+        assert_eq!(l.tags.iter().map(|t| (t.content_type, t.start, t.length_marker)).collect::<Vec<_>>(), [(content::ITEM_ARTIST, 5, 8), (content::ITEM_TITLE, 17, 5)]);
+        // after the hold of the song its other text, as long as it says
+        p.tick(t0 + Duration::from_secs(12));
+        let l = on_air(&p);
+        assert_eq!(l.text, "With Anna until ten");
+        assert!(!l.item_running);
+        assert_eq!(l.tags.iter().map(|t| (t.content_type, t.start, t.length_marker)).collect::<Vec<_>>(), [(content::PROGRAMME_HOST, 5, 3)]);
+        p.tick(t0 + Duration::from_secs(20));
+        assert_eq!(on_air(&p).text, "With Anna until ten");
+        p.tick(t0 + Duration::from_secs(32));
+        assert_eq!(on_air(&p).text, "Now: An Artist - A Song");
+        assert_eq!(p.status.lock().script_error, None);
+    }
+
+    #[test]
+    fn a_script_that_fails_or_gives_nothing_leaves_the_text_made_here() {
+        let (mut p, _) = station(Dls { script: Some("function dls(ctx) {\n  return ctx.song.artist\n}".into()), station_text: Some("Radio".into()), ..Default::default() });
+        p.tick(Instant::now());
+        assert_eq!(p.status.lock().label, "Radio");
+        let e = p.status.lock().script_error.clone().expect("its error");
+        assert!(e.starts_with("TypeError") && e.ends_with("(line 2)"), "{e}");
+        let (mut p, _) = station(Dls { script: Some("function dls( {".into()), station_text: Some("Radio".into()), ..Default::default() });
+        p.tick(Instant::now());
+        assert_eq!(p.status.lock().label, "Radio");
+        assert!(p.status.lock().script_error.as_deref().is_some_and(|e| e.starts_with("SyntaxError")));
+        let (mut p, _) = station(Dls { script: Some("function dls(ctx) { console.log('asked', ctx.event); return null }".into()), station_text: Some("Radio".into()), ..Default::default() });
+        p.tick(Instant::now());
+        assert_eq!(p.status.lock().label, "Radio");
+        assert_eq!(p.status.lock().script_error, None);
+        assert!(p.status.lock().script_log.back().is_some_and(|l| l.ends_with(" asked start")));
+    }
+
+    #[test]
+    fn the_script_is_called_every_so_often_at_its_cron_times_and_on_actions() {
+        let script = "schedule.every(2)\nschedule.cron('15 12 31 2 *', 'job')\nlet n = 0\nfunction dls(ctx) {\n  if (ctx.event === 'action') return 'Action: ' + ctx.action.text\n  if (ctx.event === 'every') { n += 1; return 'Every ' + n }\n  return 'Start'\n}";
+        let (mut p, _) = station(Dls { script: Some(script.into()), rotate_s: Some(60), ..Default::default() });
+        let actions = ActionSlot::default();
+        actions.lock().push(json!({"text": "Old"}));
+        p.actions(actions.clone());
+        let t0 = Instant::now();
+        p.tick(t0);
+        assert_eq!(p.status.lock().label, "Start");
+        assert_eq!(p.status.lock().script_plan, ["every 2 s", "cron 15 12 31 2 * (job)"]);
+        p.tick(t0 + Duration::from_secs(1));
+        assert_eq!(p.status.lock().label, "Start");
+        p.tick(t0 + Duration::from_millis(2100));
+        assert_eq!(p.status.lock().label, "Every 1");
+        // an action pushed before the programme began is not for it; one pushed now is, at once
+        actions.lock().push(json!({"text": "News"}));
+        p.tick(t0 + Duration::from_millis(2300));
+        assert_eq!(p.status.lock().label, "Action: News");
+        // cron: each minute once, not the one the script started in
+        let s = p.script.as_mut().unwrap();
+        s.cron_minute = None;
+        let at = |minute| When { minute, hour: 12, day: 31, month: 2, weekday: 3 };
+        assert!(s.cron_due(at(15), (126, 61, 12, 15)).is_empty(), "the minute it started in");
+        s.cron_minute = None;
+        assert!(s.cron_due(at(14), (126, 61, 12, 14)).is_empty());
+        assert_eq!(s.cron_due(at(15), (126, 61, 12, 15)), ["job"]);
+        assert!(s.cron_due(at(15), (126, 61, 12, 15)).is_empty(), "once a minute");
+        assert!(s.cron_due(at(16), (126, 61, 12, 16)).is_empty());
+    }
+
+    #[test]
+    fn a_script_is_tried_out_with_what_radios_would_get() {
+        let r = try_script("function dls(ctx) {\n  console.log(ctx.event)\n  return [`${ctx.song.artist} - ${ctx.song.title}`, 'x'.repeat(140)]\n}", sample_ctx(), "song", Value::Null, true);
+        assert_eq!(r["error"], Value::Null);
+        let t = &r["texts"];
+        assert_eq!(t[0]["text"], "An Artist - A Song");
+        assert_eq!(t[0]["tags"], json!([{ "kind": "artist", "text": "An Artist" }, { "kind": "title", "text": "A Song" }]));
+        assert_eq!((t[0]["song"].as_bool(), t[0]["cut"].as_bool()), (Some(true), Some(false)));
+        assert_eq!((t[1]["bytes"].as_u64(), t[1]["cut"].as_bool()), (Some(140), Some(true)));
+        assert_eq!(t[1]["onAir"].as_str().map(|s| s.chars().count()), Some(128));
+        assert_eq!(r["log"], json!(["song"]));
+        let r = try_script("schedule.every(30)\nfunction dls(ctx) { return ctx.action.name }", sample_ctx(), "action", json!({ "action": { "name": "news" } }), false);
+        assert_eq!((r["texts"][0]["text"].as_str(), r["texts"][0]["tags"].as_array().map(Vec::len)), (Some("news"), Some(0)));
+        assert_eq!(r["plan"], json!(["every 30 s"]));
+        let r = try_script("function dls( {", sample_ctx(), "song", Value::Null, true);
+        assert!(r["error"].as_str().is_some_and(|e| e.starts_with("SyntaxError")), "{r}");
+    }
+
+    #[test]
+    fn what_the_script_reads_from_the_web_goes_on_air_when_it_comes() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                use std::io::{Read, Write};
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b);
+                let body = "{\"now\": \"Sunny, 21 C\"}";
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let script = format!("function dls(ctx) {{\n  const w = http.get('http://{addr}/weather', {{ every_s: 300 }})\n  return w && w.ok ? 'Weather: ' + w.json().now : 'Radio'\n}}");
+        let (mut p, _) = station(Dls { script: Some(script), rotate_s: Some(60), ..Default::default() });
+        let t0 = Instant::now();
+        p.tick(t0);
+        assert_eq!(p.status.lock().label, "Radio");
+        for i in 1..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            p.tick(t0 + Duration::from_millis(100 * i));
+            if p.status.lock().label != "Radio" {
+                break;
+            }
+        }
+        // at once, not at the next turn of the texts a minute later
+        assert_eq!(p.status.lock().label, "Weather: Sunny, 21 C");
+        assert_eq!(p.status.lock().script_reads, [(format!("http://{addr}/weather"), 200, None)]);
+    }
+}
+
+#[cfg(test)]
 mod ahead_tests {
     use super::*;
 
@@ -1089,6 +1748,28 @@ mod ahead_tests {
         assert!(ahead > 0.0 && ahead < 20.0, "whole {ahead} s before");
         let after = a.p.status.lock().air_after_s.unwrap();
         assert!((1.5..3.0).contains(&after), "measured {after} s after the playout");
+    }
+
+    #[test]
+    fn the_song_after_named_while_one_is_on_its_way_waits_for_it() {
+        let mut a = Air::new();
+        a.now("Artist One - Song One");
+        a.run(2.0);
+        // at 2 s: song two starts at the playout at 42 s, on air at about 44 s
+        a.next("Artist Two - Song Two", 40);
+        a.run(39.0);
+        assert_eq!(a.state(), Some("ready"));
+        // at 41 s the playout starts song two and names song three at once
+        a.run(1.0);
+        a.next("Artist Three - Song Three", 200);
+        a.run(1.0);
+        assert_eq!(a.state(), Some("ready"), "song two's slide stays on its way");
+        a.run(1.0);
+        a.now("Artist Two - Song Two");
+        a.run(1.0);
+        assert!(a.p.status.lock().ahead_s.is_some_and(|s| s > 0.0), "song two's slide showed when it started");
+        assert_eq!(a.p.next.as_ref().map(|n| n.item.title.clone()).as_deref(), Some("Song Three"));
+        assert_eq!(a.state(), Some("waiting"));
     }
 
     #[test]

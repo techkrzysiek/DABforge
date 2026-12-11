@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/config", "crates/odr", "crates/monitor", "crates/pad", "crates/sls", "crates/content", "crates/mux", "crates/fdk", "crates/mp2", "crates/audio", "crates/exchange", "crates/bridge", "crates/dabforge"]
+members = ["crates/config", "crates/odr", "crates/monitor", "crates/pad", "crates/sls", "crates/content", "crates/script", "crates/mux", "crates/fdk", "crates/mp2", "crates/audio", "crates/exchange", "crates/bridge", "crates/dabforge"]
 
 [workspace.package]
 version = "0.5.6"
@@ -23,6 +23,8 @@ rust-embed = "8"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
 ureq = { version = "2", features = ["json"] }
+# the JavaScript of station scripts (QuickJS-ng, MIT)
+rquickjs = "0.15"
 # MagicDAB receiver core (decodes our own output); same owner and licence
 magicdab-dab = { git = "https://github.com/techkrzysiek/MagicDAB", rev = "91db2045e67ce111b585ea733962587adac00a66" }
 magicdab-codecs = { git = "https://github.com/techkrzysiek/MagicDAB", rev = "91db2045e67ce111b585ea733962587adac00a66" }
@@ -37,6 +39,7 @@ dabforge-monitor = { path = "crates/monitor" }
 dabforge-mux = { path = "crates/mux" }
 dabforge-odr = { path = "crates/odr" }
 dabforge-pad = { path = "crates/pad" }
+dabforge-script = { path = "crates/script" }
 dabforge-sls = { path = "crates/sls" }
 
 # the DAB decoder (DSP) needs optimisation to keep up in real time, also in dev builds

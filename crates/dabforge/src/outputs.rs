@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dabforge_config::Config;
-use dabforge_content::{Programme, PushSlot, Source, Status, UpcomingSlot};
+use dabforge_content::{ActionSlot, Programme, PushSlot, Source, Status, UpcomingSlot};
 use dabforge_pad::PadEncoder;
 use parking_lot::Mutex;
 
@@ -19,6 +19,8 @@ pub struct OutputRt {
     pub push: PushSlot,
     /// the song the playout says comes next (its slide goes ahead)
     pub upcoming: UpcomingSlot,
+    /// actions pushed for the station's script
+    pub actions: ActionSlot,
     pub pad: Arc<Mutex<PadEncoder>>,
     /// seconds of silence of the source, for the silence text of the DLS
     pub silence: Arc<std::sync::atomic::AtomicU32>,
@@ -33,6 +35,16 @@ pub struct OutputRt {
 }
 
 impl OutputRt {
+    /// Its text comes from a script of the station.
+    pub fn has_script(&self) -> bool {
+        self.made_of.1.as_ref().and_then(|d| d.script.as_deref()).is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Its text goes out with DL Plus.
+    pub fn dl_plus(&self) -> bool {
+        self.made_of.1.as_ref().is_none_or(|d| d.dl_plus)
+    }
+
     pub fn stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.socket_stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -79,6 +91,7 @@ pub fn start(cfg: &Config, prev: &[OutputRt], w: &mut crate::runtime::Wiring, la
         // what the playout pushes stays with the station
         let push: PushSlot = prev.iter().find(|o| o.source == src.id).map(|o| o.push.clone()).unwrap_or_default();
         let upcoming: UpcomingSlot = prev.iter().find(|o| o.source == src.id).map(|o| o.upcoming.clone()).unwrap_or_default();
+        let actions: ActionSlot = prev.iter().find(|o| o.source == src.id).map(|o| o.actions.clone()).unwrap_or_default();
         let mut changed = false;
         for o in &src.outputs {
             // PAD only for outputs encoded here or answered over a PAD socket
@@ -141,6 +154,7 @@ pub fn start(cfg: &Config, prev: &[OutputRt], w: &mut crate::runtime::Wiring, la
             // a first guess of the time from the playout to the air: the delay here and a second or
             // two of the stream's way (measured on the first song that comes as said)
             prog.upcoming(upcoming.clone(), src.delay_ms.unwrap_or(5000) as f32 / 1000.0 + 1.5);
+            prog.actions(actions.clone());
             let status = prog.status.clone();
             let silence = prog.silence();
             let stop = Arc::new(AtomicBool::new(false));
@@ -172,6 +186,7 @@ pub fn start(cfg: &Config, prev: &[OutputRt], w: &mut crate::runtime::Wiring, la
                 status,
                 push: push.clone(),
                 upcoming: upcoming.clone(),
+                actions: actions.clone(),
                 pad,
                 silence,
                 made_of,

@@ -36,6 +36,47 @@ export function CarrierPill({ name, mon, ls }: { name: string; mon?: MuxView; ls
   return <span className={'pill ' + STATE_PILL[ls.state]}>{ls.state === 'ok' ? `On air, ${name}` : `${name}: ${STATE_TEXT[ls.state]}`}</span>
 }
 
+const NEXT_STATE: Record<string, [string, string]> = {
+  waiting: ['wait', 'its slide waits for its time'],
+  sending: ['wait', 'its slide is on its way'],
+  ready: ['ok', 'its slide is on the radios, shown when it starts'],
+}
+
+/** The song playing and the one the playout says comes next, with how far its slide is. */
+function SongsCard({ st, d }: { st: J; d: Data }) {
+  const outs = d.outputs.filter((o) => o.source === st.id)
+  const o = outs.find((x) => x.nextSlide) ?? outs[0]
+  if (!o) return null
+  const [pill, state] = NEXT_STATE[o.nextSlide ?? ''] ?? ['', '']
+  return (
+    <div className="aside-card">
+      <h3>Songs</h3>
+      <div className="aside-rows">
+        <div className="aside-row">
+          <span className="k">Now</span>
+          <span className="song-name">{o.artist ? `${o.artist} - ${o.title}` : o.title || '—'}</span>
+        </div>
+        <div className="aside-row">
+          <span className="k">
+            Next
+            <span className="hint">{o.nextSlide ? state : 'the playout names none (POST …/next)'}</span>
+          </span>
+          {o.nextSlide ? <span className={'song-name' + (pill === 'ok' ? ' ready' : '')}>{`${o.nextArtist} - ${o.nextTitle}`}</span> : <span className="hint">—</span>}
+        </div>
+        {o.aheadS != null && (
+          <div className="aside-row">
+            <span className="k">
+              Last slide sent ahead
+              {o.airAfterS != null && <span className="hint">songs start on air {o.airAfterS.toFixed(1)} s after the playout</span>}
+            </span>
+            <span className={'pill ' + (o.aheadS >= 0 ? 'ok' : 'warn')}>{o.aheadS >= 0 ? `ready ${o.aheadS.toFixed(1)} s early` : `${(-o.aheadS).toFixed(1)} s late`}</span>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export function StationAside({ st, d }: { st: J; d: Data }) {
   const { cfg } = useEd()
   const listen = useListen()
@@ -127,6 +168,7 @@ export function StationAside({ st, d }: { st: J; d: Data }) {
           <div className="hint">Nothing yet: put the station on a mux that runs here or is watched, and its slide and text show here live.</div>
         )}
       </div>
+      <SongsCard st={st} d={d} />
       {src && (
         <div className="aside-card">
           <h3>Stream coming in</h3>
