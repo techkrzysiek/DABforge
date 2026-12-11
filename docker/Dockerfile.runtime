@@ -4,7 +4,7 @@
 #   docker build --build-context odr-src=odr-dabmux -f docker/Dockerfile.runtime docker
 # MagicDAB is a fixed version, tested with this DABforge: a newer one comes with a commit that
 # changes the line below.
-ARG MAGICDAB=ghcr.io/techkrzysiek/magicdab:0.3.88
+ARG MAGICDAB=ghcr.io/techkrzysiek/magicdab:0.3.90
 FROM ${MAGICDAB} AS magicdab
 
 FROM debian:trixie-slim AS odr
